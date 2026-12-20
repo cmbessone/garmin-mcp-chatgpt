@@ -4,9 +4,10 @@ import hashlib
 import json
 import re
 from functools import wraps
+import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from garmin_mcp.oauth import CLIENT_ID, REDIRECT_URI, SCOPE, OAuthGateway
+from garmin_mcp.oauth import CLIENT_ASSERTION_TYPE, CLIENT_ID, PUBLIC_CLIENT_ID, REDIRECT_URI, SCOPE, OAuthGateway
 
 
 ISSUER = "https://garmin.example.test"
@@ -42,9 +43,9 @@ async def invoke(gateway, path, *, method="GET", query="", body=b"", headers=())
     return start["status"], response_headers, response_body
 
 
-def request_args(*, state="state-value", challenge=None):
+def request_args(*, client_id=PUBLIC_CLIENT_ID, state="state-value", challenge=None):
     return {
-        "response_type": "code", "client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI,
+        "response_type": "code", "client_id": client_id, "redirect_uri": REDIRECT_URI,
         "state": state, "code_challenge": challenge or "A" * 43,
         "code_challenge_method": "S256", "scope": SCOPE, "resource": ISSUER + "/mcp",
     }
@@ -63,6 +64,7 @@ async def test_oauth_metadata_is_consistent_and_minimal():
     assert status == 200
     assert metadata["issuer"] == ISSUER
     assert metadata["code_challenge_methods_supported"] == ["S256"]
+    assert metadata["token_endpoint_auth_methods_supported"] == ["none", "private_key_jwt"]
     assert metadata["authorization_response_iss_parameter_supported"] is True
     assert metadata["client_id_metadata_document_supported"] is True
     assert metadata["scopes_supported"] == [SCOPE]
@@ -90,7 +92,7 @@ async def test_authorize_pkce_token_exchange_and_mcp_resource_validation():
     callback = parse_qs(urlsplit(headers[b"location"].decode()).query)
     assert callback["state"] == [args["state"]]
     assert callback["iss"] == [ISSUER]
-    token_form = urlencode({"grant_type": "authorization_code", "client_id": CLIENT_ID,
+    token_form = urlencode({"grant_type": "authorization_code", "client_id": args["client_id"],
                             "resource": ISSUER + "/mcp", "code": callback["code"][0],
                             "redirect_uri": REDIRECT_URI, "code_verifier": verifier}).encode()
     status, _, token_body = await invoke(gateway, "/token", method="POST", body=token_form)
@@ -127,9 +129,35 @@ async def test_code_cannot_be_redeemed_with_wrong_verifier_or_twice():
     _, headers, _ = await invoke(gateway, "/authorize", method="POST",
                                  body=urlencode({"transaction": transaction, "password": SECRET}).encode())
     code = parse_qs(urlsplit(headers[b"location"].decode()).query)["code"][0]
-    wrong = urlencode({"grant_type": "authorization_code", "client_id": CLIENT_ID,
+    wrong = urlencode({"grant_type": "authorization_code", "client_id": args["client_id"],
                        "resource": ISSUER + "/mcp", "code": code, "redirect_uri": REDIRECT_URI,
                        "code_verifier": "z" * 64}).encode()
     status, _, _ = await invoke(gateway, "/token", method="POST", body=wrong)
     assert status == 400
     assert code not in gateway.codes
+
+
+@async_test
+async def test_chatgpt_stable_client_requires_a_valid_one_time_assertion():
+    def verify(assertion, client_id):
+        if assertion != "test-signed-assertion" or client_id != CLIENT_ID:
+            return None
+        now = int(time.time())
+        return {"iss": client_id, "sub": client_id, "jti": "assertion-once", "iat": now,
+                "exp": now + 120}
+
+    gateway = OAuthGateway(None, ISSUER, SECRET, client_assertion_verifier=verify)
+    verifier = "z" * 64
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    args = request_args(client_id=CLIENT_ID, challenge=challenge)
+    _, _, page = await invoke(gateway, "/authorize", query=urlencode(args))
+    transaction = re.search(rb"name='transaction' value='([^']+)'", page).group(1).decode()
+    _, headers, _ = await invoke(gateway, "/authorize", method="POST",
+                                 body=urlencode({"transaction": transaction, "password": SECRET}).encode())
+    code = parse_qs(urlsplit(headers[b"location"].decode()).query)["code"][0]
+    form = {"grant_type": "authorization_code", "client_id": CLIENT_ID, "resource": ISSUER + "/mcp",
+            "code": code, "redirect_uri": REDIRECT_URI, "code_verifier": verifier,
+            "client_assertion_type": CLIENT_ASSERTION_TYPE, "client_assertion": "test-signed-assertion"}
+    status, _, body = await invoke(gateway, "/token", method="POST", body=urlencode(form).encode())
+    assert status == 200
+    assert json.loads(body)["token_type"] == "Bearer"

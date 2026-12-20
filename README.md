@@ -36,10 +36,11 @@ For the production Railway service at `https://garmin-mcp-chatgpt-production.up.
 | Authorization Server Metadata (RFC 8414) | `https://garmin-mcp-chatgpt-production.up.railway.app/.well-known/oauth-authorization-server` |
 | Authorize | `https://garmin-mcp-chatgpt-production.up.railway.app/authorize` |
 | Token | `https://garmin-mcp-chatgpt-production.up.railway.app/token` |
-| ChatGPT public CIMD client ID | `https://chatgpt.com/oauth/public-client.json` |
+| ChatGPT stable CIMD client ID | `https://chatgpt.com/oauth/client.json` |
+| ChatGPT public CIMD fallback | `https://chatgpt.com/oauth/public-client.json` |
 | ChatGPT redirect URI | `https://chatgpt.com/connector_platform_oauth_redirect` |
 
-The authorization server advertises `authorization_code`, PKCE `S256`, public client authentication `none`, issuer identification (`iss`), and only the `garmin:read` scope. ChatGPT's known public client ID and exact redirect URI are allowlisted; there is no open client registration endpoint. The `/mcp` 401 response includes the RFC 9728 metadata URL in `WWW-Authenticate` for discovery.
+The authorization server advertises `authorization_code`, PKCE `S256`, client authentication `none` and `private_key_jwt`, issuer identification (`iss`), and only the `garmin:read` scope. ChatGPT's two known CIMD IDs and exact redirect URI are allowlisted; there is no open client registration endpoint. The stable `client.json` ID uses an RS256 client assertion verified against ChatGPT's published JWKS at `https://chatgpt.com/oauth/jwks.json`; the `public-client.json` fallback uses `none`. The `/mcp` 401 response includes the RFC 9728 metadata URL in `WWW-Authenticate` for discovery.
 
 ## Railway setup and ChatGPT
 
@@ -52,7 +53,7 @@ The Railway service is `garmin-mcp-chatgpt` in `production`. Set these service v
 
 Do not put any of these values in the repository, deployment command, or logs. Keep the service at one replica because authorization codes and pending login transactions are short-lived in-memory state. The Garmin key is not involved in the OAuth login page: enter only the separate MCP login secret there.
 
-In ChatGPT, open **Settings → Apps → Advanced settings → Add custom MCP server**, enter the MCP URL above, and select **OAuth**. ChatGPT discovers the metadata and uses the public client ID and redirect URI above; there is no client ID or client secret to register manually. In the browser authorization page, enter the value of `MCP_OAUTH_LOGIN_SECRET` (or the legacy `MCP_ACCESS_TOKEN` fallback). If the ChatGPT UI shows a redirect URI for this connection, it must be the exact stable URI listed above.
+In ChatGPT, open **Settings → Apps → Advanced settings → Add custom MCP server**, enter the MCP URL above, and select **OAuth**. ChatGPT discovers the metadata and uses the stable client ID and redirect URI above; there is no client ID or client secret to register manually. In the browser authorization page, enter the value of `MCP_OAUTH_LOGIN_SECRET` (or the legacy `MCP_ACCESS_TOKEN` fallback). If the ChatGPT UI shows a redirect URI for this connection, it must be the exact stable URI listed above.
 
 ## Tests
 

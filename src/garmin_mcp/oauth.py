@@ -13,8 +13,12 @@ import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 SCOPE = "garmin:read"
-CLIENT_ID = "https://chatgpt.com/oauth/public-client.json"
+CLIENT_ID = "https://chatgpt.com/oauth/client.json"
+PUBLIC_CLIENT_ID = "https://chatgpt.com/oauth/public-client.json"
+CLIENT_IDS = {CLIENT_ID, PUBLIC_CLIENT_ID}
 REDIRECT_URI = "https://chatgpt.com/connector_platform_oauth_redirect"
+CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+CHATGPT_JWKS_URI = "https://chatgpt.com/oauth/jwks.json"
 
 
 def _b64(value: bytes) -> str:
@@ -28,7 +32,7 @@ def _unb64(value: str) -> bytes:
 class OAuthGateway:
     """ASGI wrapper that serves OAuth endpoints and protects the MCP app."""
 
-    def __init__(self, app, issuer: str, login_secret: str):
+    def __init__(self, app, issuer: str, login_secret: str, *, client_assertion_verifier=None):
         parsed = urlsplit(issuer)
         if parsed.scheme != "https" or not parsed.netloc or parsed.path not in ("", "/"):
             raise ValueError("issuer must be an HTTPS origin without a path")
@@ -38,6 +42,9 @@ class OAuthGateway:
         self.issuer = issuer.rstrip("/")
         self.resource = self.issuer + "/mcp"
         self._login_key = login_secret.encode()
+        self._client_assertion_verifier = client_assertion_verifier
+        self._jwks_client = None
+        self._used_assertions: dict[str, float] = {}
         self.signing_key = hmac.new(self._login_key, b"garmin-mcp-oauth-v1", hashlib.sha256).digest()
         self.pending: dict[str, dict] = {}
         self.codes: dict[str, dict] = {}
@@ -56,7 +63,8 @@ class OAuthGateway:
                 "issuer": self.issuer, "authorization_endpoint": self.issuer + "/authorize",
                 "token_endpoint": self.issuer + "/token", "response_types_supported": ["code"],
                 "grant_types_supported": ["authorization_code"], "code_challenge_methods_supported": ["S256"],
-                "token_endpoint_auth_methods_supported": ["none"], "scopes_supported": [SCOPE],
+                "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+                "scopes_supported": [SCOPE],
                 "client_id_metadata_document_supported": True,
                 "authorization_response_iss_parameter_supported": True,
             })
@@ -94,7 +102,7 @@ class OAuthGateway:
             values = {key: self._one(p, key) for key in (
                 "response_type", "client_id", "redirect_uri", "state", "code_challenge",
                 "code_challenge_method", "scope", "resource")}
-            if values["response_type"] != "code" or values["client_id"] != CLIENT_ID:
+            if values["response_type"] != "code" or values["client_id"] not in CLIENT_IDS:
                 raise ValueError("unauthorized_client")
             if values["redirect_uri"] != REDIRECT_URI or values["code_challenge_method"] != "S256":
                 raise ValueError("invalid_request")
@@ -160,7 +168,11 @@ class OAuthGateway:
             code = self._one(p, "code")
             redirect = self._one(p, "redirect_uri")
             verifier = self._one(p, "code_verifier")
-            if client != CLIENT_ID or resource != self.resource:
+            assertion = p.get("client_assertion", [""])
+            assertion_type = p.get("client_assertion_type", [""])
+            if len(assertion) != 1 or len(assertion_type) != 1:
+                raise ValueError("invalid_client")
+            if client not in CLIENT_IDS or resource != self.resource:
                 raise ValueError("invalid_client")
         except (ValueError, UnicodeError) as exc:
             await self._json(send, 400, {"error": str(exc) or "invalid_request"})
@@ -171,6 +183,28 @@ class OAuthGateway:
             return
         if record["client_id"] != client or record["resource"] != resource or record["redirect_uri"] != redirect:
             await self._json(send, 400, {"error": "invalid_grant"})
+            return
+        if client == CLIENT_ID:
+            if assertion_type[0] != CLIENT_ASSERTION_TYPE or not assertion[0]:
+                await self._json(send, 400, {"error": "invalid_client"})
+                return
+            try:
+                claims = self._verify_client_assertion(assertion[0], client)
+            except Exception:
+                claims = None
+            if not claims:
+                await self._json(send, 400, {"error": "invalid_client"})
+                return
+            assertion_id = claims.get("jti")
+            if (not isinstance(assertion_id, str) or not assertion_id or len(assertion_id) > 512
+                    or assertion_id in self._used_assertions):
+                await self._json(send, 400, {"error": "invalid_client"})
+                return
+            self._used_assertions[assertion_id] = float(claims["exp"])
+            self._used_assertions = {key: expiry for key, expiry in self._used_assertions.items()
+                                     if expiry > time.time()}
+        elif assertion[0] or assertion_type[0]:
+            await self._json(send, 400, {"error": "invalid_client"})
             return
         if not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier):
             await self._json(send, 400, {"error": "invalid_grant"})
@@ -184,6 +218,31 @@ class OAuthGateway:
                             "scope": SCOPE, "iat": now, "exp": now + 3600, "jti": secrets.token_urlsafe(16)})
         await self._json(send, 200, {"access_token": token, "token_type": "Bearer", "expires_in": 3600,
                                      "scope": SCOPE})
+
+    def _verify_client_assertion(self, assertion: str, client_id: str) -> dict | None:
+        if self._client_assertion_verifier is not None:
+            return self._client_assertion_verifier(assertion, client_id)
+        import jwt
+
+        if self._jwks_client is None:
+            self._jwks_client = jwt.PyJWKClient(CHATGPT_JWKS_URI, cache_jwk_set=True, timeout=5)
+        signing_key = self._jwks_client.get_signing_key_from_jwt(assertion)
+        claims = jwt.decode(
+            assertion,
+            signing_key.key,
+            algorithms=["RS256"],
+            audience=self.issuer + "/token",
+            issuer=client_id,
+            leeway=30,
+            options={"require": ["iss", "sub", "aud", "exp", "iat", "jti"]},
+        )
+        if claims.get("sub") != client_id:
+            return None
+        now = time.time()
+        if (claims["exp"] > now + 300 or claims["exp"] <= now or claims["iat"] > now + 60
+                or claims["exp"] - claims["iat"] > 300):
+            return None
+        return claims
 
     def _sign(self, claims):
         head = _b64(b'{"alg":"HS256","typ":"JWT"}')
