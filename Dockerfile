@@ -5,4 +5,4 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 RUN pip install --no-cache-dir .
 EXPOSE 8000
-CMD ["sh", "-c", "python -c 'from garmin_mcp.server import mcp; mcp.settings.port=int(__import__(\"os\").environ.get(\"PORT\", \"8000\")); mcp.run(transport=\"streamable-http\")'"]
+CMD ["python", "-m", "garmin_mcp.server"]
