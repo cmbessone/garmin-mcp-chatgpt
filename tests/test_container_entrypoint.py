@@ -11,5 +11,7 @@ def test_docker_starts_authenticated_server_module_directly():
     assert json.loads(command) == ["python", "-m", "garmin_mcp.server"]
 
     server = (ROOT / "src/garmin_mcp/server.py").read_text()
-    assert 'uvicorn.run(authenticated, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))' in server
-    assert 'mcp.run(transport="streamable-http")' not in server
+    assert 'uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))' in server
+    assert "OAuthGateway" in server
+    assert "TransportSecuritySettings(" in server
+    assert "allowed_hosts=[PUBLIC_HOST, f\"{PUBLIC_HOST}:*\"" in server

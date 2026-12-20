@@ -1,15 +1,28 @@
 """MCP tools for read-only access to personal Garmin data."""
 
 from datetime import date
-import hmac
 import os
+from urllib.parse import urlsplit
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 import uvicorn
 
 from .client import GarminClient, GarminError
+from .oauth import OAuthGateway
 
-mcp = FastMCP("garmin-personal", json_response=True, stateless_http=True)
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://garmin-mcp-chatgpt-production.up.railway.app").rstrip("/")
+PUBLIC_HOST = urlsplit(PUBLIC_BASE_URL).netloc
+mcp = FastMCP(
+    "garmin-personal",
+    json_response=True,
+    stateless_http=True,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[PUBLIC_HOST, f"{PUBLIC_HOST}:*", "localhost:*", "127.0.0.1:*", "[::1]:*"],
+        allowed_origins=[f"https://{PUBLIC_HOST}", "http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*"],
+    ),
+)
 _client: GarminClient | None = None
 
 
@@ -51,26 +64,11 @@ def steps(start_date: str, end_date: str) -> object:
 
 
 def main() -> None:
-    access_token = os.getenv("MCP_ACCESS_TOKEN", "").strip()
-    if not access_token:
-        raise RuntimeError("MCP_ACCESS_TOKEN is required to protect the HTTP endpoint")
-    app = mcp.streamable_http_app()
-
-    async def authenticated(scope, receive, send):
-        if scope["type"] == "http":
-            headers = dict(scope.get("headers", []))
-            supplied = headers.get(b"authorization", b"").decode("latin1")
-            expected = f"Bearer {access_token}"
-            if not hmac.compare_digest(supplied, expected):
-                body = b"Unauthorized"
-                await send({"type": "http.response.start", "status": 401,
-                            "headers": [(b"content-type", b"text/plain"),
-                                        (b"content-length", str(len(body)).encode())]})
-                await send({"type": "http.response.body", "body": body})
-                return
-        await app(scope, receive, send)
-
-    uvicorn.run(authenticated, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+    login_secret = os.getenv("MCP_OAUTH_LOGIN_SECRET") or os.getenv("MCP_ACCESS_TOKEN", "")
+    if not login_secret:
+        raise RuntimeError("Set MCP_OAUTH_LOGIN_SECRET (or the existing MCP_ACCESS_TOKEN) in the environment")
+    app = OAuthGateway(mcp.streamable_http_app(), PUBLIC_BASE_URL, login_secret)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
 
 
 if __name__ == "__main__":
